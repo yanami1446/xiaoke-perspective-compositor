@@ -2166,8 +2166,10 @@ export const GLOBAL_FINISHING_FRAG = /* glsl */ `
 
   uniform sampler2D uSceneTex;
   uniform sampler2D uBgTex;
+  uniform sampler2D uBgRtTex;
   uniform sampler2D uOccMaskTex;
   uniform float uHasBgTex;
+  uniform float uHasBgRtTex;
   uniform float uHasOccMask;
   uniform float uBgOpacity;
   uniform vec2 uTexSize;
@@ -2272,11 +2274,14 @@ export const GLOBAL_FINISHING_FRAG = /* glsl */ `
     vec3 col = sceneCol.rgb;
 
     // 1. Composite crisp foreground occlusion cleanly in front of character & shadows
-    //    Applies the exact same Background Layer PS adjustments so occlusion is 100% seamless!
-    if (uHasOccMask > 0.5 && uHasBgTex > 0.5 && uBgOpacity > 0.002) {
+    //    Prefers bgRenderTarget (which already includes Background PS adjustments + DoF bokeh)
+    //    so foreground occlusion is 100% seamless with the rendered background!
+    if (uHasOccMask > 0.5 && (uHasBgRtTex > 0.5 || uHasBgTex > 0.5) && uBgOpacity > 0.002) {
       float occAlpha = texture2D(uOccMaskTex, vUv).a * uBgOpacity;
       if (occAlpha > 0.002) {
-        vec3 fgCol = applyLayerColorAdjustments(texture2D(uBgTex, vUv).rgb);
+        vec3 fgCol = uHasBgRtTex > 0.5
+          ? texture2D(uBgRtTex, vUv).rgb
+          : applyLayerColorAdjustments(texture2D(uBgTex, vUv).rgb) * uBgOpacity;
         col = mix(col, fgCol, occAlpha);
       }
     }
@@ -2333,8 +2338,10 @@ export function createGlobalFinishingMaterial(): THREE.ShaderMaterial {
     uniforms: {
       uSceneTex: { value: null },
       uBgTex: { value: null },
+      uBgRtTex: { value: null },
       uOccMaskTex: { value: null },
       uHasBgTex: { value: 0 },
+      uHasBgRtTex: { value: 0 },
       uHasOccMask: { value: 0 },
       uBgOpacity: { value: 1.0 },
       uTexSize: { value: new THREE.Vector2(1600, 900) },

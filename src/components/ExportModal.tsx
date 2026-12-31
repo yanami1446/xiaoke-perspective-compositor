@@ -442,6 +442,7 @@ export function ExportModal({
 
         const camEval = evaluateSceneCameraAtTime({
           time: hasUnifiedSolve ? bgMediaT : t,
+          timelineTime: t,
           sceneSolve,
           worldAlign,
           cameraKeyframes: timeline.cameraKeyframes,

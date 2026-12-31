@@ -376,6 +376,8 @@ export function App() {
   const [step, setStep] = useState<WorkflowStep>('perspective');
   const [compositeSubTab, setCompositeSubTab] = useState<CompositeSubTab>('lighting');
   const [isDrawingOcclusion, setIsDrawingOcclusion] = useState(false);
+  const isDrawingOcclusionRef = useRef(false);
+  isDrawingOcclusionRef.current = isDrawingOcclusion;
 
   const [calibration, setCalibration] = useState<CalibrationState>(createDefaultCalibration);
   const [actors, setActors] = useState<ActorItem[]>(() => [createDefaultActor()]);
@@ -752,6 +754,7 @@ export function App() {
     const hasUnified = Boolean(sceneSolve && sceneSolve.enabled && sceneSolve.keyframes.length >= 2);
     return evaluateSceneCameraAtTime({
       time: hasUnified ? activeBgMediaTime : currentTime,
+      timelineTime: currentTime,
       sceneSolve,
       worldAlign,
       cameraKeyframes: timeline.cameraKeyframes,
@@ -831,6 +834,7 @@ export function App() {
       if (tl.cameraKeyframes.length > 0 || hasUnifiedSolve) {
         const camEval = evaluateSceneCameraAtTime({
           time: hasUnifiedSolve ? bgMediaT : t,
+          timelineTime: t,
           sceneSolve: activeSolve,
           worldAlign: activeAlign,
           cameraKeyframes: tl.cameraKeyframes,
@@ -1037,6 +1041,7 @@ export function App() {
 
       const camEval = evaluateSceneCameraAtTime({
         time: hasUnifiedSolve ? bgMediaT : localTime,
+        timelineTime: localTime,
         sceneSolve: activeSolve,
         worldAlign: worldAlignRef.current,
         cameraKeyframes: tl.cameraKeyframes,
@@ -1950,6 +1955,10 @@ export function App() {
       occlusionRef.current = next;
       setOcclusion(next);
 
+      // Avoid writing incomplete (<3 point) polygons into cameraKeyframes mid-draw;
+      // handleFinishDrawingOcclusion commits the completed mask cleanly.
+      if (isDrawingOcclusionRef.current) return;
+
       const tl = timelineRef.current;
       const allowAutoCam = bgSourceKindRef.current === 'video' || tl.cameraKeyframes.length > 0;
       if (!allowAutoCam) return;
@@ -2775,8 +2784,9 @@ export function App() {
   const handleAddOcclusionPolygon = () => {
     pushHistorySnapshot();
     const id = `occ_${Date.now()}`;
-    const idx = occlusion.polygons.length + 1;
-    setOcclusion((prev) => ({
+    const prev = occlusionRef.current;
+    const idx = prev.polygons.length + 1;
+    const nextOcc: OcclusionState = {
       ...prev,
       enabled: true,
       activeId: id,
@@ -2784,12 +2794,16 @@ export function App() {
         ...prev.polygons,
         { id, name: `前景遮罩 ${idx}`, enabled: true, points: [], featherPx: 1.5 },
       ],
-    }));
+    };
+    occlusionRef.current = nextOcc;
+    setOcclusion(nextOcc);
+    isDrawingOcclusionRef.current = true;
     setIsDrawingOcclusion(true);
     setStatusMsg('请沿前景物体边缘左键逐点点击，双击或点绿点闭合。');
   };
 
   const handleFinishDrawingOcclusion = useCallback(() => {
+    isDrawingOcclusionRef.current = false;
     setIsDrawingOcclusion(false);
     const prev = occlusionRef.current;
     const cleaned = prev.polygons.filter((p) => p.points.length >= 3);
@@ -2801,7 +2815,18 @@ export function App() {
     };
     occlusionRef.current = nextOcc;
     setOcclusion(nextOcc);
-  }, []);
+
+    const tl = timelineRef.current;
+    const allowAutoCam = bgSourceKindRef.current === 'video' || tl.cameraKeyframes.length > 0;
+    if (allowAutoCam && cleaned.length > 0) {
+      const t = currentTimeRef.current;
+      const eps = getKeyframeSnapEps(tl.fps);
+      const onKf = tl.cameraKeyframes.some((k) => Math.abs(k.time - t) <= eps);
+      if (tl.autoKey || (tl.autoUpdateExisting && onKf)) {
+        upsertCameraKeyframeAt(t, calibrationRef.current, cleaned);
+      }
+    }
+  }, [upsertCameraKeyframeAt]);
 
   const handleUndoLastOcclusionPoint = () => {
     if (!occlusion.activeId) return;
@@ -2982,7 +3007,11 @@ export function App() {
       setBgLayerAdjustments(normalizeLayerAdjustments(data.bgLayerAdjustments));
       if (data.overlay) setOverlay(data.overlay);
       if (data.relighting) setRelighting({ ...createDefaultRelighting(), ...data.relighting });
-      if (data.occlusion) setOcclusion({ ...createDefaultOcclusion(), ...data.occlusion });
+      if (data.occlusion) {
+        const loadedOcc = { ...createDefaultOcclusion(), ...data.occlusion };
+        occlusionRef.current = loadedOcc;
+        setOcclusion(loadedOcc);
+      }
       if (data.crop) setCrop({ ...createDefaultCrop(), ...data.crop });
       if (data.depthMap) setDepthMap((p) => ({ ...p, ...data.depthMap }));
       if (loadedTimeline) {
@@ -4631,9 +4660,10 @@ export function App() {
                       <input
                         type="checkbox"
                         checked={occlusion.enabled}
-                        onChange={(e) =>
-                          setOcclusion((p) => ({ ...p, enabled: e.target.checked }))
-                        }
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          updateOcclusionWithAutoKey((p) => ({ ...p, enabled: checked }));
+                        }}
                       />
                     </label>
                   </div>
@@ -4671,9 +4701,12 @@ export function App() {
                     <input
                       type="checkbox"
                       checked={occlusion.showOverlayTint}
-                      onChange={(e) =>
-                        setOcclusion((p) => ({ ...p, showOverlayTint: e.target.checked }))
-                      }
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        const nextOcc = { ...occlusionRef.current, showOverlayTint: checked };
+                        occlusionRef.current = nextOcc;
+                        setOcclusion(nextOcc);
+                      }}
                     />
                   </label>
 
@@ -4691,7 +4724,9 @@ export function App() {
                             className={`mask-item ${isActive ? 'active' : ''}`}
                             onClick={() => {
                               if (!isDrawingOcclusion) {
-                                setOcclusion((p) => ({ ...p, activeId: poly.id }));
+                                const nextOcc = { ...occlusionRef.current, activeId: poly.id };
+                                occlusionRef.current = nextOcc;
+                                setOcclusion(nextOcc);
                               }
                             }}
                           >
@@ -4703,16 +4738,17 @@ export function App() {
                                 <input
                                   type="checkbox"
                                   checked={poly.enabled}
-                                  onChange={(e) =>
-                                    setOcclusion((prev) => ({
+                                  onChange={(e) => {
+                                    const checked = e.target.checked;
+                                    updateOcclusionWithAutoKey((prev) => ({
                                       ...prev,
                                       polygons: prev.polygons.map((item) =>
                                         item.id === poly.id
-                                          ? { ...item, enabled: e.target.checked }
+                                          ? { ...item, enabled: checked }
                                           : item
                                       ),
-                                    }))
-                                  }
+                                    }));
+                                  }}
                                 />
                                 <span>
                                   {poly.name} ({poly.points.length}点)
@@ -4741,16 +4777,17 @@ export function App() {
                                   max={8}
                                   step={0.5}
                                   value={poly.featherPx}
-                                  onChange={(e) =>
-                                    setOcclusion((prev) => ({
+                                  onChange={(e) => {
+                                    const val = Number(e.target.value);
+                                    updateOcclusionWithAutoKey((prev) => ({
                                       ...prev,
                                       polygons: prev.polygons.map((item) =>
                                         item.id === poly.id
-                                          ? { ...item, featherPx: Number(e.target.value) }
+                                          ? { ...item, featherPx: val }
                                           : item
                                       ),
-                                    }))
-                                  }
+                                    }));
+                                  }}
                                 />
                               </div>
                             )}

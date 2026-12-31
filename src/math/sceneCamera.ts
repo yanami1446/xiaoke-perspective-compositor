@@ -84,7 +84,10 @@ function getCachedSolveArrays(solve: SceneSolveState): CachedSolveArrays {
  * animated foreground `occlusionPolygons` stored in `cameraKeyframes` continue interpolating cleanly!
  */
 export function evaluateSceneCameraAtTime(opts: {
+  /** Media time for COLMAP 3D sceneSolve (and default time for cameraKeyframes if timelineTime is omitted) */
   time: number;
+  /** Timeline time for authored cameraKeyframes & animated foreground occlusionPolygons */
+  timelineTime?: number;
   sceneSolve: SceneSolveState | null | undefined;
   worldAlign: WorldAlignSettings;
   cameraKeyframes: CameraKeyframe[];
@@ -103,6 +106,7 @@ export function evaluateSceneCameraAtTime(opts: {
 } {
   const {
     time,
+    timelineTime,
     sceneSolve,
     worldAlign,
     cameraKeyframes,
@@ -114,9 +118,12 @@ export function evaluateSceneCameraAtTime(opts: {
     fallbackCrop,
   } = opts;
 
+  const kfTime = timelineTime ?? time;
+
   // Always let `evaluateCameraAtTime` interpolate animated foreground occlusion masks cleanly
+  // using timeline time (even when COLMAP 3D sceneSolve uses trimmed/retimed video media time!)
   const legacyEval = evaluateCameraAtTime(
-    time,
+    kfTime,
     cameraKeyframes,
     fallbackCalibration,
     fallbackOcclusion,

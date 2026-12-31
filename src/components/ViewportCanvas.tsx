@@ -279,36 +279,54 @@ function buildGroundGridGroup(sizeMeters: number, opacity: number): THREE.Group 
   return group;
 }
 
-let sharedMaskCanvas: HTMLCanvasElement | null = null;
+let shared2dMaskCanvas: HTMLCanvasElement | null = null;
 let sharedFullExportCanvas: HTMLCanvasElement | null = null;
 
 function buildFeatheredMaskCanvas(
   width: number,
   height: number,
-  polygons: OcclusionPolygon[]
+  polygons: OcclusionPolygon[],
+  targetCanvas?: HTMLCanvasElement | null
 ): HTMLCanvasElement | null {
   const activePolys = polygons.filter((p) => p.enabled && p.points.length >= 3);
   if (activePolys.length === 0) return null;
 
-  if (!sharedMaskCanvas) sharedMaskCanvas = document.createElement('canvas');
-  if (sharedMaskCanvas.width !== width || sharedMaskCanvas.height !== height) {
-    sharedMaskCanvas.width = width;
-    sharedMaskCanvas.height = height;
+  let canvas = targetCanvas ?? null;
+  if (!canvas) {
+    if (!shared2dMaskCanvas) shared2dMaskCanvas = document.createElement('canvas');
+    canvas = shared2dMaskCanvas;
   }
-  const mCtx = sharedMaskCanvas.getContext('2d');
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
+  const mCtx = canvas.getContext('2d');
   if (!mCtx) return null;
+  mCtx.setTransform(1, 0, 0, 1, 0, 0);
+  mCtx.globalCompositeOperation = 'source-over';
+  mCtx.globalAlpha = 1;
+  mCtx.filter = 'none';
   mCtx.clearRect(0, 0, width, height);
 
   const scaleTo1080 = Math.max(width, height) / 1920;
   for (const poly of activePolys) {
     mCtx.save();
     const blurPx = Math.max(0, poly.featherPx * scaleTo1080);
+    // Push vertices pinned to the frame border outward by the blur kernel radius so
+    // canvas-edge blur never creates a semi-transparent gap along the screen edges!
+    const borderPad = blurPx > 0.2 ? Math.ceil(blurPx * 3 + 4) : 0;
     if (blurPx > 0.2) mCtx.filter = `blur(${blurPx.toFixed(2)}px)`;
     mCtx.fillStyle = '#ffffff';
     mCtx.beginPath();
     poly.points.forEach((pt, idx) => {
-      const x = pt.x * width;
-      const y = pt.y * height;
+      let x = pt.x * width;
+      let y = pt.y * height;
+      if (borderPad > 0) {
+        if (pt.x <= 0.002) x = -borderPad;
+        else if (pt.x >= 0.998) x = width + borderPad;
+        if (pt.y <= 0.002) y = -borderPad;
+        else if (pt.y >= 0.998) y = height + borderPad;
+      }
       if (idx === 0) mCtx.moveTo(x, y);
       else mCtx.lineTo(x, y);
     });
@@ -316,7 +334,7 @@ function buildFeatheredMaskCanvas(
     mCtx.fill();
     mCtx.restore();
   }
-  return sharedMaskCanvas;
+  return canvas;
 }
 
 function renderOcclusionForegroundLayer(
@@ -536,7 +554,10 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(fu
     bgTexture: THREE.Texture | null;
     lastBgVideoTime: number;
     depthTexture: THREE.Texture | null;
+    occMaskCanvas: HTMLCanvasElement;
     occMaskTexture: THREE.CanvasTexture | null;
+    occMaskTexW: number;
+    occMaskTexH: number;
     occMaskSig: string;
     refPillarSig: string;
     exportBgCanvas: HTMLCanvasElement | null;
@@ -819,7 +840,10 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(fu
       bgTexture: null,
       lastBgVideoTime: -1,
       depthTexture: null,
+      occMaskCanvas: document.createElement('canvas'),
       occMaskTexture: null,
+      occMaskTexW: 0,
+      occMaskTexH: 0,
       occMaskSig: '',
       refPillarSig: '',
       exportBgCanvas: null,
@@ -1701,21 +1725,30 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(fu
       }
 
       // Cache feathered occlusion mask by resolution + polygon signature -> ZERO per-frame 2D blur CPU stalls!
+      // CRITICAL: Three.js r172 allocates immutable WebGL2 `texStorage2D` for CanvasTexture.
+      // Whenever (rtW, rtH) changes (zoom, play<->pause, resize, 4K export), we MUST dispose and
+      // recreate `occMaskTexture`; otherwise `texSubImage2D` either fails with GL_INVALID_VALUE
+      // (growing) or writes into only a bottom-left sub-rectangle leaving staircase artifacts (shrinking)!
       const hasActiveOcc =
         occEnabled && occPolys.some((p) => p.enabled && p.points.length >= 3);
       if (hasActiveOcc) {
         const nextSig = buildOcclusionSignature(rtW, rtH, occPolys);
-        if (nextSig !== ctx.occMaskSig || !ctx.occMaskTexture) {
-          const maskCanvas = buildFeatheredMaskCanvas(rtW, rtH, occPolys);
+        const sizeChanged = rtW !== ctx.occMaskTexW || rtH !== ctx.occMaskTexH;
+        if (nextSig !== ctx.occMaskSig || !ctx.occMaskTexture || sizeChanged) {
+          const maskCanvas = buildFeatheredMaskCanvas(rtW, rtH, occPolys, ctx.occMaskCanvas);
           if (maskCanvas) {
-            if (!ctx.occMaskTexture || ctx.occMaskTexture.image !== maskCanvas) {
+            if (!ctx.occMaskTexture || ctx.occMaskTexture.image !== maskCanvas || sizeChanged) {
               ctx.occMaskTexture?.dispose();
               const mt = new THREE.CanvasTexture(maskCanvas);
               mt.colorSpace = THREE.NoColorSpace;
               mt.minFilter = THREE.LinearFilter;
               mt.magFilter = THREE.LinearFilter;
+              mt.wrapS = THREE.ClampToEdgeWrapping;
+              mt.wrapT = THREE.ClampToEdgeWrapping;
               mt.generateMipmaps = false;
               ctx.occMaskTexture = mt;
+              ctx.occMaskTexW = rtW;
+              ctx.occMaskTexH = rtH;
             }
             ctx.occMaskTexture.needsUpdate = true;
             ctx.occMaskSig = nextSig;
@@ -1743,8 +1776,10 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(fu
       // Pass 3: Render each actor flattened (body + shadows + rim + halo + reflection) -> composite with master opacity
       renderFlattenedActorsTo(ctx.renderTarget, ctx.bgRenderTarget.texture);
 
-      // Pass 4: Global Finishing (crisp PS-adjusted Foreground Occlusion + Lens Flare + Grade + Vignette + Check Views)
+      // Pass 4: Global Finishing (crisp PS-adjusted & DoF-matched Foreground Occlusion + Lens Flare + Grade + Vignette + Check Views)
       ctx.finishingMat.uniforms.uSceneTex.value = ctx.renderTarget.texture;
+      ctx.finishingMat.uniforms.uBgRtTex.value = ctx.bgRenderTarget.texture;
+      ctx.finishingMat.uniforms.uHasBgRtTex.value = 1;
       ctx.renderer.setRenderTarget(null);
       ctx.renderer.setClearColor(0x000000, 0);
       ctx.renderer.autoClear = true;
@@ -1904,7 +1939,8 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(fu
           fallbackCrop: crop,
         });
         effectiveCam = liveEval.solvedCamera;
-        effectiveOccPolys = liveEval.occlusionPolygons;
+        // Keep interactive `occlusion.polygons` authoritative while paused/editing so the WebGL
+        // execution ALWAYS matches the SVG purple preview 1:1 (never silently overwritten by stale keyframes)!
       }
 
       syncRefPillarHelper(effectiveCam, overlay.showReferencePillar);
@@ -2451,9 +2487,15 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(fu
         if (!targetId) return prev;
         return {
           ...prev,
-          polygons: prev.polygons.map((poly) =>
-            poly.id === targetId ? { ...poly, points: [...poly.points, clamped] } : poly
-          ),
+          polygons: prev.polygons.map((poly) => {
+            if (poly.id !== targetId) return poly;
+            // Ignore coincident duplicate point emitted by the 2nd click of a double-click finish!
+            const last = poly.points[poly.points.length - 1];
+            if (last && Math.hypot(last.x - clamped.x, last.y - clamped.y) < 0.0025) {
+              return poly;
+            }
+            return { ...poly, points: [...poly.points, clamped] };
+          }),
         };
       });
       return;
@@ -3216,8 +3258,9 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(fu
             );
           })()}
 
-          {/* Foreground Occlusion Polygons Editor */}
-          {(isOcclusionEditMode || (occlusion.enabled && occlusion.showOverlayTint)) &&
+          {/* Foreground Occlusion Polygons Editor (hidden during live playback to prevent stale SVG tint drift!) */}
+          {!isPlaying &&
+            (isOcclusionEditMode || (occlusion.enabled && occlusion.showOverlayTint)) &&
             occlusion.polygons.map((poly) => {
               if (!poly.enabled && !isOcclusionEditMode) return null;
               const isActive = poly.id === occlusion.activeId;
