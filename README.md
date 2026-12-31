@@ -1,7 +1,8 @@
 # 南小科 · 溶 v3.3（多角色 3D 实景透视、多轨剪辑与电影级溶图工作台）
 
-> 由 **南方科技大学学生新闻社（SUSTech Student News Agency）** 研发的本地 WebGL2 + Three.js 2D/3D 实景融合合成工作台。  
+> 由 **南方科技大学学生新闻社（SUSTech Student News Agency）** 研发(并非) (哈基米神力说是)的本地 WebGL2 + Three.js 2D/3D 实景融合合成工作台。  
 > 集成 **Premiere Pro 风格多轨素材剪辑时间轴**、**COLMAP 全局 3D 场景与 6DoF 运镜反求**、**Depth-Anything-V2 像素级自动遮挡与物理散景景深**、**Photoshop 级独立图层精修**、**Lightroom 级双直方图溶图打光**，以及 **本地 FFmpeg / NVENC 多格式视频渲染与 Premiere Pro `.xml` 分轨工程导出**。
+<img width="1856" height="963" alt="image" src="https://github.com/user-attachments/assets/ed230594-f38d-4d5b-b685-3d63c3e2c2d3" />
 
 ---
 
